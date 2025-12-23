@@ -1,0 +1,53 @@
+# Keep placeholder files
+!**/.gitkeep
+
+# Env and secrets
+.env
+.env.*
+*.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+coverage.*
+*.log
+
+# Virtual environments
+.venv/
+venv/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+dist/
+.turbo/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+*-journal
+
+# Runtime data / uploads / volumes
+server/data/
+server/storage/
+docker-data/
+volumes/
+tmp/
+temp/
+.cache/
+
+# OS / editor junk
+.DS_Store
+.idea/
+.vscode/

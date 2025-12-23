@@ -1,0 +1,1168 @@
+# FilterAI Backend Architecture (Local-first MVP)
+
+**Stack:** Python 3.11+ • FastAPI • Clerk Auth • SQLite • Local Storage • Redis + RQ • ML (FFmpeg + Whisper + MediaPipe) • **Gemini API (Gemini 2.5 Flash)**
+
+> Bu hujjat `architecture.md` sifatida ishlatiladi (yakuniy, source of truth). Kod yozishda shu arxitekturaga **100%** rioya qilinadi.
+> Siz kiritgan o‘zgarishlar **to‘liq inobatga olingan**:
+> ✅ **Local storage** (S3/MinIO yo‘q)
+> ✅ **SQLite** (Postgres yo‘q)
+> ✅ AI **Gemini API** orqali: **`gemini-2.5-flash`**
+
+---
+
+## 1) Maqsad va scope
+
+### 1.1 Mahsulot oqimlari (2 ta yadro)
+
+1. **Startup Idea Scoring**
+
+* foydalanuvchi startup g‘oya kiritadi
+* AI (Gemini) + rule-layer 5 mezon bo‘yicha baholaydi
+* umumiy score + kuchli/zaif tomonlar + next steps + sector label
+* VC/accelerator moslashtirish (matching)
+
+2. **Pitch Training (video)**
+
+* foydalanuvchi video upload qiladi (local disk)
+* worker video/audio tahlil qiladi:
+
+  * speaking pace & clarity
+  * body language & gestures
+  * eye contact & presence
+* score + actionable improvement tips + highlights timeline
+
+### 1.2 MVP dizayn printsiplari
+
+* **Tez start**: DB va storage local, 1 komandada run
+* **Async heavy tasks**: scoring/matching/pitch-analysis doim queue orqali
+* **Dev-friendly**: `LLM_MODE=stub`, `ML_MODE=lite`, `AUTH_MODE=dev` bor
+* **Keyin scale**: SQLite → Postgres, Local → S3 migratsiya oson (interface qatlamlari)
+
+---
+
+## 2) High-level arxitektura (komponentlar)
+
+```mermaid
+flowchart LR
+  U[Client (Web)] -->|Bearer JWT (Clerk)| API[FastAPI API Service]
+  API --> DB[(SQLite DB file)]
+  API -->|enqueue jobs| R[(Redis)]
+  W[Worker (RQ consumer)] -->|consume jobs| R
+  W --> DB
+  API -->|PUT upload| FS[(Local Storage /data/uploads)]
+  W -->|read video + write artifacts| FS
+```
+
+* **API**: CRUD + auth + job enqueue + status/result endpoints
+* **Worker**: job consumer, ML pipeline, Gemini scoring, matching
+* **SQLite**: tez start, ammo single-writer cheklovi bor (WAL + busy_timeout shart)
+* **Redis + RQ**: background jobs (RQ — Redis-backed Python queue)
+
+---
+
+## 3) Runtime topologiya (local)
+
+**Services:**
+
+* `api` — FastAPI
+* `worker` — RQ worker
+* `redis` — queue backend
+
+**Persistent volumes (host → container):**
+
+* `./local-data/db` → `/data/db`
+* `./local-data/uploads` → `/data/uploads`
+
+> SQLite DB ham, videolar ham container o‘chsa ham saqlanadi.
+
+---
+
+## 4) Repo struktura (qat’iy)
+
+```
+filterai-backend/
+├─ README.md
+├─ .env.example
+├─ docker-compose.yml
+├─ pyproject.toml
+├─ alembic.ini
+├─ alembic/
+│  ├─ env.py
+│  ├─ script.py.mako
+│  └─ versions/
+├─ apps/
+│  ├─ api/
+│  │  ├─ Dockerfile
+│  │  └─ app/
+│  │     ├─ main.py
+│  │     ├─ core/
+│  │     │  ├─ config.py
+│  │     │  ├─ logging.py
+│  │     │  ├─ middleware.py        # request-id, timing, etc.
+│  │     │  ├─ errors.py            # global exception handlers
+│  │     │  ├─ security.py          # Clerk JWT verify + dev auth
+│  │     │  └─ rate_limit.py        # Redis-based
+│  │     ├─ db/
+│  │     │  ├─ base.py              # declarative base
+│  │     │  ├─ pragmas.py           # WAL, busy_timeout, foreign_keys
+│  │     │  └─ session.py           # async engine + session dependency
+│  │     ├─ common/
+│  │     │  ├─ pagination.py
+│  │     │  ├─ responses.py         # standard envelopes
+│  │     │  └─ idempotency.py       # keys + helpers
+│  │     ├─ integrations/
+│  │     │  ├─ queue/
+│  │     │  │  ├─ client.py         # Redis/RQ init
+│  │     │  │  └─ tasks.py          # task name constants
+│  │     │  ├─ storage/
+│  │     │  │  ├─ base.py           # Storage interface
+│  │     │  │  └─ local.py          # Local implementation
+│  │     │  └─ llm/
+│  │     │     ├─ base.py           # LLM interface
+│  │     │     ├─ stub.py           # deterministic stub
+│  │     │     ├─ gemini.py         # Google GenAI SDK client
+│  │     │     ├─ prompts.py
+│  │     │     └─ validators.py     # JSON schema validation
+│  │     ├─ modules/
+│  │     │  ├─ auth/
+│  │     │  ├─ users/
+│  │     │  ├─ ideas/
+│  │     │  ├─ scoring/
+│  │     │  ├─ vc_directory/
+│  │     │  ├─ matching/
+│  │     │  ├─ pitch_training/
+│  │     │  └─ admin/
+│  │     └─ tests/
+│  │        ├─ unit/
+│  │        └─ integration/
+│  ├─ worker/
+│  │  ├─ Dockerfile
+│  │  └─ worker/
+│  │     ├─ main.py                # rq worker bootstrap
+│  │     ├─ core/
+│  │     │  ├─ config.py
+│  │     │  └─ logging.py
+│  │     ├─ db/
+│  │     │  └─ session.py
+│  │     ├─ jobs/
+│  │     │  ├─ scoring_job.py
+│  │     │  ├─ matching_job.py
+│  │     │  └─ pitch_analysis_job.py
+│  │     ├─ ml/
+│  │     │  ├─ preprocess/
+│  │     │  │  ├─ ffmpeg.py
+│  │     │  │  └─ ffprobe.py
+│  │     │  ├─ speech/
+│  │     │  │  ├─ whisper_asr.py
+│  │     │  │  ├─ pace.py
+│  │     │  │  └─ clarity.py
+│  │     │  ├─ vision/
+│  │     │  │  ├─ frames.py
+│  │     │  │  ├─ pose_mediapipe.py
+│  │     │  │  ├─ face_mesh.py
+│  │     │  │  └─ eye_contact.py
+│  │     │  └─ scoring/
+│  │     │     ├─ pitch_score.py
+│  │     │     ├─ highlights.py
+│  │     │     └─ tips.py
+│  │     └─ integrations/
+│  │        ├─ llm/
+│  │        └─ storage/
+│  └─ shared/
+│     ├─ types/
+│     └─ utils/
+└─ docs/
+   ├─ architecture.md
+   ├─ api.md
+   ├─ db_schema.md
+   ├─ ml_pipeline.md
+   └─ runbook.md
+```
+
+---
+
+## 5) Konfiguratsiya (.env) — yakuniy
+
+Quyidagi env’lar arxitekturaning “contract”i.
+
+### 5.1 Auth (Clerk)
+
+Clerk JWT verifikatsiyasi “manual” bo‘lishi kerak (JWKS orqali).
+
+* `AUTH_MODE=clerk` (default) — real JWT tekshirish
+* `AUTH_MODE=dev` — local/test bypass
+
+### 5.2 `.env.example` (to‘liq)
+
+```env
+# ---------- Auth ----------
+AUTH_MODE=clerk
+CLERK_JWKS_URL=https://api.clerk.dev/.well-known/jwks.json
+CLERK_ISSUER=https://clerk.example.com
+CLERK_AUDIENCE=api-audience
+DEV_DUMMY_USER_ID=dev_user_123
+DEV_DUMMY_USER_ROLE=admin
+
+# ---------- DB (SQLite async) ----------
+DATABASE_URL=sqlite+aiosqlite:////data/db/filterai.db
+SQLITE_BUSY_TIMEOUT_MS=5000
+
+# ---------- Redis / Queue (RQ) ----------
+REDIS_URL=redis://redis:6379/0
+QUEUE_MODE=rq
+WORKER_CONCURRENCY=1
+
+# ---------- LLM (Gemini API) ----------
+LLM_MODE=stub                   # stub | real
+LLM_PROVIDER=gemini             # fixed for production
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-2.5-flash   # default model id 
+
+# Thinking controls (Gemini 2.5 series supports thinkingBudget)
+# thinking_budget = 0 disables thinking; -1 enables dynamic thinking; range 0..24576 for 2.5 Flash 
+GEMINI_THINKING_BUDGET=0
+GEMINI_INCLUDE_THOUGHTS=false   # thought summaries (debug)
+
+# ---------- Storage (Local) ----------
+STORAGE_PROVIDER=local
+LOCAL_STORAGE_PATH=/data/uploads
+PUBLIC_BASE_URL=http://localhost:8000
+
+# ---------- Pitch Training ----------
+MAX_VIDEO_SECONDS=420
+MAX_UPLOAD_MB=200
+FRAME_FPS=12
+ML_MODE=lite                    # lite | full
+
+# ---------- API ----------
+API_PORT=8000
+LOG_LEVEL=INFO
+REQUEST_RATE_LIMIT=60           # per minute (per user or IP)
+CORS_ORIGINS=http://localhost:3000
+```
+
+---
+
+## 6) AuthN/AuthZ dizayni (Clerk)
+
+### 6.1 JWT verification (AUTH_MODE=clerk)
+
+**API** quyidagilarni MUST qiladi:
+
+1. `Authorization: Bearer <JWT>` ni o‘qish
+2. JWKS dan keylarni olib **cache** qilish (`CLERK_JWKS_URL`)
+3. JWT imzosini verify qilish (alg tekshir, key selection, signature verify)
+4. `iss == CLERK_ISSUER`
+5. `aud` claim bo‘lsa, `CLERK_AUDIENCE` bilan mosligi
+6. `exp`, `nbf` tekshirish (token eskirmagan bo‘lishi)
+7. `sub` → `clerk_user_id` sifatida request context’ga joylash
+
+### 6.2 Dev auth (AUTH_MODE=dev)
+
+* JWT shart emas
+* `DEV_DUMMY_USER_ID` bilan user mapping qilinadi (DB’da bo‘lmasa auto-create)
+
+### 6.3 DB mapping
+
+`users` jadvali:
+
+* `clerk_user_id` UNIQUE, MUST
+* role-based admin: `users.role == "admin"`
+
+### 6.4 Authorization policy
+
+* Admin endpointlar: `/admin/*` → `role=admin` shart
+* User resurslari:
+
+  * `ideas.user_id == current_user.id` bo‘lmasa 403
+  * `pitch_sessions.user_id == current_user.id` bo‘lmasa 403
+
+---
+
+## 7) Global API standartlari
+
+### 7.1 Request-ID / Correlation
+
+* Client `X-Request-ID` yuborsa, shu ishlatiladi
+* Yubormasa, API `req_<uuid>` yaratadi
+* Response header: `X-Request-ID`
+
+### 7.2 Standard error format (hamma endpointlar)
+
+```json
+{
+  "error": {
+    "code": "STRING_CODE",
+    "message": "Human readable",
+    "details": {}
+  },
+  "request_id": "req_..."
+}
+```
+
+### 7.3 Rate limiting (MVP)
+
+* Redis key: `rate:<user_or_ip>:<minute_bucket>`
+* Limit: `REQUEST_RATE_LIMIT` / min
+* Enforce (kamida):
+
+  * `POST /ideas/{id}/score`
+  * `POST /pitch-sessions/{id}/start-analysis`
+  * `PUT /storage/upload/*` (optional)
+
+### 7.4 Soft delete
+
+* `ideas.deleted_at` set → listlarda ko‘rsatilmaydi
+
+---
+
+## 8) SQLite DB dizayni (tez start, lekin barqaror)
+
+### 8.1 SQLite pragmalar (majburiy)
+
+SQLite API + Worker parallel yozadi. Shuning uchun MUST:
+
+* `PRAGMA journal_mode=WAL;`
+* `PRAGMA synchronous=NORMAL;`
+* `PRAGMA busy_timeout=SQLITE_BUSY_TIMEOUT_MS;`
+* `PRAGMA foreign_keys=ON;`
+
+### 8.2 Concurrency
+
+* Single-writer lock bo‘lishi mumkin
+* `WORKER_CONCURRENCY=1` default
+
+---
+
+## 9) Local Storage (fayl tizimi)
+
+### 9.1 Root
+
+* `LOCAL_STORAGE_PATH=/data/uploads`
+
+### 9.2 Layout
+
+* Pitch raw video:
+
+  * `pitch/<pitch_session_id>/raw.<ext>`
+* Derived artifacts:
+
+  * audio: `pitch/<id>/audio.wav`
+  * frames: `pitch/<id>/frames/frame_%06d.jpg`
+  * transcript: `pitch/<id>/artifacts/transcript.json`
+  * metrics: `pitch/<id>/artifacts/metrics.json`
+
+### 9.3 Upload xavfsizligi (MUST)
+
+* object_key sanitization:
+
+  * `..` taqiqlanadi
+  * absolute path taqiqlanadi
+  * only allowed prefixes: `pitch/`
+* `MAX_UPLOAD_MB` enforced
+* write atomically: temp file → rename (partial uploaddan himoya)
+
+---
+
+## 10) DB Schema (SQLite) — TO‘LIQ
+
+> Eslatma: SQLite JSONB yo‘q; SQLAlchemy `JSON` type TEXT sifatida saqlaydi.
+
+### 10.1 `users`
+
+| field         | type                         | notes            |
+| ------------- | ---------------------------- | ---------------- |
+| id            | TEXT(UUID) PK                |                  |
+| clerk_user_id | TEXT UNIQUE NOT NULL         |                  |
+| email         | TEXT NULL                    |                  |
+| role          | TEXT NOT NULL default `user` | (`user`/`admin`) |
+| created_at    | DATETIME NOT NULL            | UTC              |
+| updated_at    | DATETIME NOT NULL            | UTC              |
+
+### 10.2 `ideas`
+
+| field        | type                           | notes               |
+| ------------ | ------------------------------ | ------------------- |
+| id           | TEXT(UUID) PK                  |                     |
+| user_id      | TEXT FK(users.id)              | owner               |
+| title        | TEXT NOT NULL                  |                     |
+| payload_json | JSON NOT NULL                  | idea input          |
+| sector_label | TEXT NULL                      | cache               |
+| stage        | TEXT NULL                      | `idea/mvp/traction` |
+| geo          | TEXT NULL                      |                     |
+| status       | TEXT NOT NULL default `active` |                     |
+| created_at   | DATETIME                       |                     |
+| updated_at   | DATETIME                       |                     |
+| deleted_at   | DATETIME NULL                  | soft delete         |
+
+Indexes: user_id, created_at
+
+### 10.3 `scores` (idea scoring outputs)
+
+| field         | type              | notes                      |
+| ------------- | ----------------- | -------------------------- |
+| id            | TEXT(UUID) PK     |                            |
+| idea_id       | TEXT FK(ideas.id) |                            |
+| model_version | TEXT NOT NULL     | e.g. `gemini-2.5-flash@v1` |
+| prompt_hash   | TEXT NULL         | debug                      |
+| scores_json   | JSON NOT NULL     | full validated output      |
+| overall       | REAL NOT NULL     | 0..10                      |
+| created_at    | DATETIME NOT NULL |                            |
+
+Index: `(idea_id, created_at DESC)`
+
+### 10.4 `vc_firms`
+
+| field      | type          | notes      |
+| ---------- | ------------- | ---------- |
+| id         | TEXT(UUID) PK |            |
+| name       | TEXT NOT NULL |            |
+| thesis     | TEXT NULL     |            |
+| sectors    | JSON NULL     | array[str] |
+| stages     | JSON NULL     | array[str] |
+| geos       | JSON NULL     | array[str] |
+| ticket_min | INTEGER NULL  |            |
+| ticket_max | INTEGER NULL  |            |
+| url        | TEXT NULL     |            |
+| created_at | DATETIME      |            |
+| updated_at | DATETIME      |            |
+
+Index: name
+
+### 10.5 `matches`
+
+| field        | type                 | notes                |
+| ------------ | -------------------- | -------------------- |
+| id           | TEXT(UUID) PK        |                      |
+| idea_id      | TEXT FK(ideas.id)    |                      |
+| vc_id        | TEXT FK(vc_firms.id) |                      |
+| match_score  | REAL NOT NULL        | 0..100               |
+| reasons_json | JSON NOT NULL        | list[str] + metadata |
+| created_at   | DATETIME             |                      |
+
+Unique recommended: `(idea_id, vc_id)` for upsert.
+
+### 10.6 `pitch_sessions`
+
+| field        | type              | notes                                     |
+| ------------ | ----------------- | ----------------------------------------- |
+| id           | TEXT(UUID) PK     |                                           |
+| user_id      | TEXT FK(users.id) |                                           |
+| title        | TEXT NULL         |                                           |
+| storage_key  | TEXT NOT NULL     | `pitch/<id>/raw.mp4`                      |
+| content_type | TEXT NULL         |                                           |
+| duration_sec | INTEGER NULL      | from ffprobe                              |
+| status       | TEXT NOT NULL     | `created/uploaded/processing/done/failed` |
+| created_at   | DATETIME          |                                           |
+| updated_at   | DATETIME          |                                           |
+
+### 10.7 `analysis_jobs`
+
+| field           | type                       | notes                                  |
+| --------------- | -------------------------- | -------------------------------------- |
+| id              | TEXT(UUID) PK              |                                        |
+| entity_type     | TEXT NOT NULL              | `idea`/`pitch`                         |
+| entity_id       | TEXT NOT NULL              | uuid                                   |
+| job_type        | TEXT NOT NULL              | `idea_scoring/matching/pitch_analysis` |
+| idempotency_key | TEXT UNIQUE NULL           |                                        |
+| status          | TEXT NOT NULL              | `queued/running/done/failed`           |
+| error           | TEXT NULL                  |                                        |
+| attempts        | INTEGER NOT NULL default 0 |                                        |
+| started_at      | DATETIME NULL              |                                        |
+| finished_at     | DATETIME NULL              |                                        |
+| created_at      | DATETIME                   |                                        |
+| updated_at      | DATETIME                   |                                        |
+
+Indexes: status, (entity_type, entity_id)
+
+### 10.8 `pitch_results`
+
+| field            | type                              | notes                  |
+| ---------------- | --------------------------------- | ---------------------- |
+| id               | TEXT(UUID) PK                     |                        |
+| pitch_session_id | TEXT FK(pitch_sessions.id) UNIQUE | one result per session |
+| metrics_json     | JSON NOT NULL                     | metrics                |
+| scores_json      | JSON NOT NULL                     | subscores + overall    |
+| tips_json        | JSON NOT NULL                     | actionable list        |
+| created_at       | DATETIME                          |                        |
+
+### 10.9 `audit_logs` (recommended)
+
+| field         | type                   | notes            |
+| ------------- | ---------------------- | ---------------- |
+| id            | TEXT(UUID) PK          |                  |
+| actor_user_id | TEXT FK(users.id) NULL |                  |
+| action        | TEXT NOT NULL          | e.g. `vc.create` |
+| entity        | TEXT NOT NULL          | e.g. `vc_firms`  |
+| entity_id     | TEXT NULL              |                  |
+| meta_json     | JSON NULL              |                  |
+| created_at    | DATETIME               |                  |
+
+---
+
+## 11) ERD (Database diagram)
+
+```mermaid
+erDiagram
+  users ||--o{ ideas : owns
+  users ||--o{ pitch_sessions : owns
+  ideas ||--o{ scores : has
+  ideas ||--o{ matches : has
+  vc_firms ||--o{ matches : listed_in
+  pitch_sessions ||--|| pitch_results : produces
+  ideas ||--o{ analysis_jobs : jobs
+  pitch_sessions ||--o{ analysis_jobs : jobs
+
+  users {
+    TEXT id PK
+    TEXT clerk_user_id "UNIQUE"
+    TEXT email
+    TEXT role
+    DATETIME created_at
+    DATETIME updated_at
+  }
+```
+
+---
+
+## 12) API Endpoints (TO‘LIQ CONTRACT)
+
+> **Auth**: `AUTH_MODE=clerk` bo‘lsa, hamma protected endpointlar Bearer JWT talab qiladi.
+> **Admin**: `/admin/*` faqat `role=admin`.
+
+### 12.1 Ops
+
+#### `GET /health`
+
+200:
+
+```json
+{ "status": "ok" }
+```
+
+---
+
+### 12.2 Auth
+
+#### `GET /me`
+
+200:
+
+```json
+{
+  "id": "uuid",
+  "clerk_user_id": "user_xxx",
+  "email": "optional",
+  "role": "user",
+  "created_at": "2025-12-18T00:00:00Z"
+}
+```
+
+---
+
+### 12.3 Ideas
+
+#### `POST /ideas`
+
+Request:
+
+```json
+{
+  "title": "AI tutor ...",
+  "payload": {
+    "problem": "...",
+    "solution": "...",
+    "target_users": "...",
+    "market": "...",
+    "monetization": "...",
+    "competitors": "...",
+    "technology": "...",
+    "team": {
+      "members": [
+        { "name": "X", "role": "CEO", "experience": "..." }
+      ]
+    }
+  },
+  "stage": "idea",
+  "geo": "UZ"
+}
+```
+
+201:
+
+```json
+{
+  "id": "uuid",
+  "title": "...",
+  "payload": { ... },
+  "stage": "idea",
+  "geo": "UZ",
+  "sector_label": null,
+  "status": "active",
+  "created_at": "...",
+  "updated_at": "..."
+}
+```
+
+#### `GET /ideas?limit=20&offset=0`
+
+200:
+
+```json
+{ "items": [...], "limit": 20, "offset": 0, "total": 123 }
+```
+
+#### `GET /ideas/{id}`
+
+200:
+
+```json
+{
+  "idea": { ... },
+  "latest_score": null,
+  "matches": []
+}
+```
+
+#### `PATCH /ideas/{id}`
+
+* title/payload/stage/geo partial update
+
+#### `DELETE /ideas/{id}`
+
+* soft delete (`deleted_at` set)
+
+---
+
+### 12.4 Scoring (Idea Scoring)
+
+#### `POST /ideas/{id}/score`
+
+* `analysis_jobs` create: job_type=`idea_scoring`
+* enqueue RQ
+
+202:
+
+```json
+{ "job_id": "uuid", "status": "queued" }
+```
+
+#### `GET /ideas/{id}/score`
+
+200:
+
+```json
+{
+  "status": "done",
+  "job_id": "uuid",
+  "latest_score": {
+    "overall": 7.8,
+    "model_version": "gemini-2.5-flash@v1",
+    "sector_label": "EdTech",
+    "dimensions": {
+      "market": { "score": 8, "reasons": ["..."], "risks": ["..."], "next_steps": ["..."] },
+      "innovation": { "score": 7, "reasons": ["..."], "risks": ["..."], "next_steps": ["..."] },
+      "problem": { "score": 8, "reasons": ["..."], "risks": ["..."], "next_steps": ["..."] },
+      "team": { "score": 6, "reasons": ["..."], "risks": ["..."], "next_steps": ["..."] },
+      "investment": { "score": 7, "reasons": ["..."], "risks": ["..."], "next_steps": ["..."] }
+    },
+    "questions_to_validate": ["..."],
+    "vc_search_hints": ["seed", "edtech", "central asia"]
+  }
+}
+```
+
+---
+
+### 12.5 VC Directory
+
+#### `GET /vcs?sector=&stage=&geo=&q=&limit=&offset=`
+
+200:
+
+```json
+{
+  "items": [
+    {
+      "id": "uuid",
+      "name": "Fund A",
+      "sectors": ["EdTech"],
+      "stages": ["seed"],
+      "geos": ["UZ"],
+      "ticket_min": 25000,
+      "ticket_max": 200000,
+      "url": "..."
+    }
+  ],
+  "limit": 20,
+  "offset": 0,
+  "total": 1
+}
+```
+
+#### Admin
+
+* `POST /admin/vcs`
+* `PATCH /admin/vcs/{id}`
+* `DELETE /admin/vcs/{id}`
+
+---
+
+### 12.6 Matching
+
+#### `GET /ideas/{id}/matches`
+
+200:
+
+```json
+{
+  "items": [
+    {
+      "vc": { "id": "uuid", "name": "Fund A" },
+      "match_score": 82.5,
+      "reasons": ["Sector match: EdTech", "Stage match: seed"]
+    }
+  ]
+}
+```
+
+#### `POST /ideas/{id}/matches/refresh`
+
+202:
+
+```json
+{ "job_id": "uuid", "status": "queued" }
+```
+
+---
+
+### 12.7 Pitch Training (Video)
+
+#### `POST /pitch-sessions`
+
+Request:
+
+```json
+{ "title": "Pitch #1", "content_type": "video/mp4" }
+```
+
+201:
+
+```json
+{ "id": "uuid", "storage_key": "pitch/<id>/raw.mp4", "status": "created" }
+```
+
+#### `POST /pitch-sessions/{id}/upload-url`
+
+200:
+
+```json
+{
+  "object_key": "pitch/<id>/raw.mp4",
+  "upload_url": "http://localhost:8000/storage/upload/pitch/<id>/raw.mp4",
+  "method": "PUT",
+  "headers": { "Content-Type": "video/mp4" },
+  "max_upload_mb": 200
+}
+```
+
+#### `PUT /storage/upload/{object_key:path}`
+
+* raw bytes body
+* response 201:
+
+```json
+{ "object_key": "pitch/<id>/raw.mp4", "bytes_written": 123456 }
+```
+
+#### `POST /pitch-sessions/{id}/start-analysis`
+
+202:
+
+```json
+{ "job_id": "uuid", "status": "queued" }
+```
+
+#### `GET /pitch-sessions/{id}/result`
+
+200:
+
+```json
+{
+  "status": "done",
+  "metrics": {
+    "duration_sec": 120,
+    "words_per_minute": 155.2,
+    "filler_ratio": 0.04,
+    "long_pauses": 2,
+    "movement_score_raw": 0.62,
+    "camera_facing_ratio": 0.58
+  },
+  "scores": {
+    "pace_score": 8.0,
+    "clarity_score": 7.5,
+    "gesture_score": 6.8,
+    "posture_score": 7.2,
+    "eye_contact_score": 6.0,
+    "presence_score": 7.0,
+    "overall_pitch_score": 7.1
+  },
+  "highlights": [
+    { "t_start": 42.0, "t_end": 55.0, "type": "pace_too_fast", "note": "Gap juda tezlashgan" }
+  ],
+  "tips": [
+    "Tezlikni 130–170 WPM oralig‘ida ushlang.",
+    "Filler so‘zlarni kamaytiring (maqsad: <3%).",
+    "Kameraga qarash ulushini 60%+ ga chiqarishga harakat qiling."
+  ]
+}
+```
+
+---
+
+### 12.8 Admin
+
+#### `GET /admin/jobs?status=&limit=&offset=`
+
+#### `GET /admin/audit-logs?limit=&offset=`
+
+---
+
+## 13) Queue & Job lifecycle (Redis + RQ)
+
+RQ — Redis-backed Python job queue.
+
+### 13.1 Job status state machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> queued
+  queued --> running
+  running --> done
+  running --> failed
+  failed --> queued : retry (optional)
+```
+
+### 13.2 Jobs (3 ta)
+
+1. `idea_scoring_job(idea_id, job_id)`
+2. `matching_job(idea_id, job_id)`
+3. `pitch_analysis_job(pitch_session_id, job_id)`
+
+### 13.3 Idempotency (MUST)
+
+* scoring enqueue: duplicate job yaratmasin
+* pitch analysis start: duplicate job yaratmasin
+
+Tavsiya etilgan `idempotency_key`:
+
+* `idea_scoring:<idea_id>:<idea.updated_at_iso>`
+* `matching:<idea_id>:<latest_score.created_at_iso>`
+* `pitch_analysis:<pitch_id>:<storage_key>`
+
+### 13.4 Retry policy (MVP)
+
+* default: 0 yoki 1 retry (configurable)
+* LLM errors:
+
+  * retryable: 429/500/503
+  * non-retryable: 400/401/403
+
+---
+
+## 14) LLM Integration — Gemini API (Gemini 2.5 Flash)
+
+### 14.1 Model va SDK
+
+* Model id: **`gemini-2.5-flash`**
+* Python SDK: **Google GenAI SDK (`google-genai`)** (Client → `models.generate_content`)
+
+### 14.2 Structured output (JSON) — MUST
+
+Idea scoring natijasi **faqat JSON** bo‘lishi kerak:
+
+* `response_mime_type="application/json"`
+* `response_json_schema=<json schema>`
+  Bu Gemini structured outputs docs’da tavsiya qilinadi.
+
+### 14.3 Thinking budget (Gemini 2.5 series)
+
+Gemini 2.5 Flash’da thinking budget:
+
+* range: `0..24576`
+* `0` → thinking off
+* `-1` → dynamic thinking
+  Docs’da `thinkingBudget` (Python’da `thinking_budget`) ko‘rsatilgan.
+
+### 14.4 LLM wrapper contract
+
+`apps/api/app/integrations/llm/` ichida:
+
+* `LLMClient.score_idea(payload) -> IdeaScoreOutput`
+* `LLM_MODE=stub`:
+
+  * deterministic JSON (schema-valid)
+  * tests/dev uchun
+* `LLM_MODE=real`:
+
+  * Gemini API call
+  * strict schema validate
+  * timeouts + retry
+
+### 14.5 IdeaScoreOutput schema (contract)
+
+```json
+{
+  "model_version": "string",
+  "sector_label": "string",
+  "overall_score": 0,
+  "dimensions": {
+    "market": { "score": 0, "reasons": [], "risks": [], "next_steps": [] },
+    "innovation": { "score": 0, "reasons": [], "risks": [], "next_steps": [] },
+    "problem": { "score": 0, "reasons": [], "risks": [], "next_steps": [] },
+    "team": { "score": 0, "reasons": [], "risks": [], "next_steps": [] },
+    "investment": { "score": 0, "reasons": [], "risks": [], "next_steps": [] }
+  },
+  "questions_to_validate": [],
+  "vc_search_hints": []
+}
+```
+
+### 14.6 Rule-layer (deterministic clamp)
+
+LLM outputni barqaror qilish:
+
+* market bo‘sh → market max 5
+* monetization bo‘sh → investment max 6
+* team bo‘sh → team max 5
+* competitor bo‘sh → risksga “competition unknown”
+
+### 14.7 LLM chaqirish qayerda?
+
+* `POST /ideas/{id}/score` API **faqat enqueue qiladi**
+* LLM call **worker job** ichida bo‘ladi
+
+---
+
+## 15) VC Matching (TO‘LIQ)
+
+### 15.1 Filter
+
+* sector match (strict/soft)
+* stage match
+* geo match
+* ticket fit
+
+### 15.2 Ranking (0..100)
+
+MVP formula:
+
+* sector: 40
+* stage: 25
+* geo: 15
+* ticket_fit: 10
+* thesis keyword overlap: 10
+
+### 15.3 Persist
+
+* top N = 20 (configurable)
+* `(idea_id, vc_id)` unique bo‘lsa upsert
+
+---
+
+## 16) Pitch Training ML Pipeline (TO‘LIQ)
+
+### 16.1 Pipeline overview (sequence)
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant API as FastAPI
+  participant FS as Local Storage
+  participant R as Redis
+  participant W as Worker
+
+  C->>API: POST /pitch-sessions
+  API-->>C: 201 {id, storage_key}
+  C->>API: POST /pitch-sessions/{id}/upload-url
+  API-->>C: 200 {upload_url, object_key}
+  C->>API: PUT /storage/upload/{object_key} (video bytes)
+  API->>FS: write raw video
+  API-->>C: 201 uploaded
+  C->>API: POST /pitch-sessions/{id}/start-analysis
+  API->>R: enqueue pitch_analysis_job
+  W->>R: consume job
+  W->>FS: read video
+  W->>W: ffprobe duration, ffmpeg audio+frames
+  W->>W: whisper + mediapipe metrics
+  W->>FS: write artifacts
+  W->>API: persist pitch_results + update statuses (DB)
+  C->>API: GET /pitch-sessions/{id}/result
+  API-->>C: 200 metrics + scores + tips
+```
+
+### 16.2 Preprocess (FFmpeg/FFprobe)
+
+* Duration check: `<= MAX_VIDEO_SECONDS`
+* Audio extract:
+
+  * mono, 16kHz wav
+* Frames sampling:
+
+  * `FRAME_FPS` (default 12)
+
+### 16.3 Speech: pace & clarity
+
+* ASR: Whisper → transcript + timestamps
+* Metrics:
+
+  * words_per_minute
+  * filler_ratio
+  * long_pauses (gap > threshold)
+  * optional: voice_energy
+
+### 16.4 Vision: gestures/posture/eye-contact
+
+* MediaPipe Pose:
+
+  * movement_score_raw
+  * frozen_ratio
+  * excessive_movement_ratio
+  * posture_stability
+* MediaPipe FaceMesh:
+
+  * head yaw/pitch
+  * camera_facing_ratio (eye-contact proxy)
+
+### 16.5 Scoring (0..10 subscores)
+
+* pace_score
+* clarity_score
+* gesture_score
+* posture_score
+* eye_contact_score
+* presence_score
+* overall_pitch_score (weighted)
+
+### 16.6 Highlights
+
+Timeline ranges:
+
+* pace too fast/slow
+* long pauses
+* gaze away too long
+* extreme movement/frozen
+
+### 16.7 Tips (actionable)
+
+Rule-based (MUST) + optional LLM coach tips (OPTIONAL).
+
+### 16.8 ML_MODE
+
+* `ML_MODE=lite`:
+
+  * CPU-friendly
+  * minimal compute
+  * schema output doim bir xil
+* `ML_MODE=full`:
+
+  * ko‘proq frame/metrics (future)
+
+---
+
+## 17) Observability & Ops
+
+### 17.1 Structured logging (API + Worker)
+
+Fields:
+
+* timestamp, level
+* request_id
+* user_id, clerk_user_id (safe)
+* route, method, status_code
+* duration_ms
+* job_id (worker)
+* entity_id (idea_id/pitch_id)
+
+### 17.2 Audit logs
+
+* admin VC CRUD
+* score enqueue
+* pitch analysis start
+* errors (optional meta)
+
+---
+
+## 18) Security checklist (MUST)
+
+* JWT token log qilinmasin
+* upload path traversal block
+* upload size limit
+* file type allowlist (video/mp4, video/webm, video/quicktime)
+* ffprobe orqali duration validation
+* CORS: only allowed origins
+* dependency pinning (pyproject) + ruff/black/mypy
+
+---
+
+## 19) Testing strategy (MUST)
+
+### 19.1 Unit tests
+
+* LLM JSON schema validation
+* rule-layer clamp
+* matching scoring
+
+### 19.2 Integration tests (AUTH_MODE=dev)
+
+* create idea → enqueue score (LLM_MODE=stub) → fetch score
+* create pitch session → upload dummy file → start analysis (ML_MODE=lite) → fetch result schema
+
+### 19.3 Worker job tests
+
+* pitch_analysis_job: lite mode + tiny fixture / mocked ffmpeg call (schema preserved)
+
+---
+
+## 20) Docker-compose (Fast Start contract)
+
+* postgres yo‘q
+* minio yo‘q
+* redis bor
+* volumes: db + uploads shared
+
+---
+
+## 21) Future migration plan (keyin)
+
+* SQLite → Postgres
+* Local storage → S3/R2 (presigned URL)
+* Worker concurrency >1 (GPU/infra bo‘lsa)
+
+---
+
+## 22) MVP “Done” kriteriy
+
+1. `docker-compose up` bilan api+worker+redis ishga tushadi
+2. `GET /health` → ok
+3. `AUTH_MODE=dev`:
+
+   * idea create
+   * score enqueue → done → latest_score mavjud
+4. pitch:
+
+   * create session → upload-url → PUT upload → start-analysis → result
+5. admin:
+
+   * VC add/list
+   * matches refresh
+
+---
+
+## 23) Manbalar (faqat factual API details uchun)
+
+* Gemini model IDs va examples: `gemini-2.5-flash`
+* Structured JSON outputs: `response_mime_type=application/json` + `response_json_schema`
+* Gemini thinking budgets: `thinkingBudget` / `thinking_budget` (0..24576 for 2.5 Flash; 0 disables; -1 dynamic)
+* Clerk manual JWT verification (JWKS, exp/nbf, etc.)
+* RQ Redis Queue overview

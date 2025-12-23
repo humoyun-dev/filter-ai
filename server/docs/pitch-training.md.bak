@@ -1,0 +1,742 @@
+# Pitch Training Architecture (FilterAI) — Local-first, Full Spec
+**Scope:** Faqat “Pitch Training” funksiyasi (video upload → analiz → score/tips).  
+**Stack:** FastAPI (API) • Worker (RQ) • Redis • SQLite • Local Storage • FFmpeg/FFprobe • Whisper ASR • MediaPipe Pose + FaceMesh  
+**Optional:** Gemini (faqat metrics → coach tips), raw video yuborilmaydi.
+
+---
+
+## 0) Maqsad va natijalar
+
+### 0.1 Maqsad
+Foydalanuvchi pitch videosini yuklaydi va tizim:
+- **Speaking pace & clarity** (tezlik, filler, pauzalar)
+- **Body language & gestures** (harakat balansi, “frozen/excessive”, posture)
+- **Eye contact & presence** (kameraga qarash ulushi, presence kombinatsiyasi)
+bo‘yicha metrikalar chiqaradi, **0..10** score beradi va **actionable tips** qaytaradi.
+
+### 0.2 Asosiy outputs (API qaytaradigan)
+- `metrics` (sonlar / ratio’lar)
+- `scores` (subscores + overall, 0..10)
+- `highlights` (timeline events)
+- `tips` (amaliy tavsiyalar)
+
+---
+
+## 1) Komponentlar va mas’uliyatlar
+
+### 1.1 API Service (FastAPI)
+**Vazifalar:**
+- Pitch session yaratish
+- Upload URL (local) qaytarish
+- Local upload endpoint (PUT) orqali faylni diskka yozish
+- Analysis start endpoint (job enqueue)
+- Status/result endpointlar
+
+**AI/ML qoidasi:** API *hech qachon* Whisper/MediaPipe/FFmpeg ishlatmaydi — faqat job qo‘yadi.
+
+### 1.2 Worker Service (RQ consumer)
+**Vazifalar:**
+- Pitch analysis job’ni bajarish:
+  - ffprobe duration check
+  - ffmpeg audio extract + frame sampling
+  - Whisper transcript
+  - MediaPipe pose + face metrics
+  - scoring + highlights + tips
+- DB update (session status, results)
+- Local artifacts yozish (transcript/metrics)
+
+### 1.3 Redis + RQ
+- Queue transport
+- Backpressure
+- Retry imkoniyati (MVP’da minimal)
+
+### 1.4 SQLite
+- `pitch_sessions`, `analysis_jobs`, `pitch_results` saqlaydi
+
+### 1.5 Local Storage
+- raw video va derived artifacts:
+  - `/data/uploads/pitch/<id>/raw.mp4`
+  - `/data/uploads/pitch/<id>/audio.wav`
+  - `/data/uploads/pitch/<id>/frames/frame_000001.jpg`
+  - `/data/uploads/pitch/<id>/artifacts/transcript.json`
+  - `/data/uploads/pitch/<id>/artifacts/metrics.json`
+
+---
+
+## 2) End-to-end flow (sekvensiya)
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant API as FastAPI
+  participant FS as Local Storage
+  participant Q as Redis/RQ
+  participant W as Worker
+
+  C->>API: POST /pitch-sessions
+  API-->>C: 201 {id, storage_key, status=created}
+
+  C->>API: POST /pitch-sessions/{id}/upload-url
+  API-->>C: 200 {upload_url, object_key, method=PUT}
+
+  C->>API: PUT /storage/upload/{object_key} (video bytes)
+  API->>FS: write raw file atomically
+  API-->>C: 201 {bytes_written,...}
+  API->>API: set pitch_sessions.status=uploaded
+
+  C->>API: POST /pitch-sessions/{id}/start-analysis
+  API->>Q: enqueue pitch_analysis_job(pitch_session_id, job_id)
+  API-->>C: 202 {job_id,status=queued}
+
+  W->>Q: consume job
+  W->>FS: read raw video
+  W->>W: ffprobe duration; ffmpeg audio+frames
+  W->>W: Whisper transcript + speech metrics
+  W->>W: MediaPipe pose/face metrics
+  W->>W: scoring + highlights + tips
+  W->>FS: write artifacts (json)
+  W->>API: update DB: pitch_results + statuses
+
+  C->>API: GET /pitch-sessions/{id}/result
+  API-->>C: 200 {status=done, metrics, scores, highlights, tips}
+````
+
+---
+
+## 3) State machines (statuslar)
+
+### 3.1 pitch_sessions.status
+
+```mermaid
+stateDiagram-v2
+  [*] --> created
+  created --> uploaded: file uploaded
+  uploaded --> processing: start-analysis
+  processing --> done: success
+  processing --> failed: error
+  uploaded --> failed: invalid file (optional)
+```
+
+### 3.2 analysis_jobs.status
+
+```mermaid
+stateDiagram-v2
+  [*] --> queued
+  queued --> running
+  running --> done
+  running --> failed
+```
+
+---
+
+## 4) API Contracts (Pitch Training only)
+
+### 4.1 Create session
+
+**POST** `/pitch-sessions`
+Request:
+
+```json
+{ "title": "Pitch #1", "content_type": "video/mp4" }
+```
+
+Response `201`:
+
+```json
+{
+  "id": "uuid",
+  "storage_key": "pitch/<id>/raw.mp4",
+  "status": "created",
+  "created_at": "..."
+}
+```
+
+### 4.2 Get upload URL (local presigned analog)
+
+**POST** `/pitch-sessions/{id}/upload-url`
+Response `200`:
+
+```json
+{
+  "object_key": "pitch/<id>/raw.mp4",
+  "upload_url": "http://localhost:8000/storage/upload/pitch/<id>/raw.mp4",
+  "method": "PUT",
+  "headers": { "Content-Type": "video/mp4" },
+  "max_upload_mb": 200
+}
+```
+
+### 4.3 Upload raw video (local)
+
+**PUT** `/storage/upload/{object_key:path}`
+
+* Body: raw bytes
+* Required header: `Content-Type`
+  Response `201`:
+
+```json
+{ "object_key": "pitch/<id>/raw.mp4", "bytes_written": 123456 }
+```
+
+**Side effects:**
+
+* `pitch_sessions.status -> uploaded`
+* `pitch_sessions.content_type` set
+* (optional) compute and store file size
+
+### 4.4 Start analysis (enqueue job)
+
+**POST** `/pitch-sessions/{id}/start-analysis`
+Response `202`:
+
+```json
+{ "job_id": "uuid", "status": "queued" }
+```
+
+**Idempotency rules:**
+
+* agar session `processing` bo‘lsa → 409
+* agar `done` bo‘lsa → 200/409 (policy: default 409; refresh uchun alohida endpoint bo‘lishi mumkin)
+* `analysis_jobs.idempotency_key = "pitch_analysis:<pitch_id>:<storage_key>"` unique
+
+### 4.5 Read session
+
+**GET** `/pitch-sessions/{id}`
+Response:
+
+```json
+{
+  "id": "uuid",
+  "status": "processing",
+  "storage_key": "pitch/<id>/raw.mp4",
+  "duration_sec": 120,
+  "updated_at": "..."
+}
+```
+
+### 4.6 Get result
+
+**GET** `/pitch-sessions/{id}/result`
+Response (done):
+
+```json
+{
+  "status": "done",
+  "metrics": { ... },
+  "scores": { ... },
+  "highlights": [ ... ],
+  "tips": [ ... ]
+}
+```
+
+**If not ready:**
+
+* `status=queued|running` + empty payloads yoki 404/409 (policy: recommended return status object)
+
+---
+
+## 5) Persistence (SQLite tables involved)
+
+> Bu bo‘lim faqat pitch trainingga tegishli jadval/fieldlarni beradi.
+
+### 5.1 `pitch_sessions`
+
+* `id` (UUID)
+* `user_id`
+* `title`
+* `storage_key` (e.g. `pitch/<id>/raw.mp4`)
+* `content_type`
+* `duration_sec`
+* `status` (`created/uploaded/processing/done/failed`)
+* `created_at`, `updated_at`
+
+### 5.2 `analysis_jobs`
+
+* `id` (UUID)
+* `entity_type = "pitch"`
+* `entity_id = pitch_session_id`
+* `job_type = "pitch_analysis"`
+* `idempotency_key` (UNIQUE)
+* `status = queued/running/done/failed`
+* `attempts`, `error`, `started_at`, `finished_at`, timestamps
+
+### 5.3 `pitch_results`
+
+* `pitch_session_id` (UNIQUE, 1 result per session)
+* `metrics_json` (JSON)
+* `scores_json` (JSON)
+* `tips_json` (JSON)
+* `created_at`
+
+---
+
+## 6) Local Storage Design (security-first)
+
+### 6.1 Root + layout
+
+* `LOCAL_STORAGE_PATH=/data/uploads`
+* All pitch files under:
+
+  * `pitch/<id>/...`
+
+### 6.2 Allowed object_key rules (MUST)
+
+* Reject if:
+
+  * contains `..`
+  * starts with `/`
+  * contains `\` (windows traversal)
+  * not starting with `pitch/`
+* Normalize path: use safe join, never concatenate raw strings.
+
+### 6.3 Atomic upload write (MUST)
+
+To avoid partial uploads:
+
+* write to temp: `raw.mp4.part`
+* fsync if needed
+* rename to `raw.mp4`
+
+### 6.4 File type allowlist (recommended)
+
+Accept only:
+
+* `video/mp4`
+* `video/webm`
+* `video/quicktime`
+
+(Ext mapping: mp4/webm/mov). If mismatch: reject.
+
+---
+
+## 7) Worker Job: `pitch_analysis_job` (full pipeline)
+
+### 7.1 Job input & invariants
+
+Input: `pitch_session_id`, `job_id`
+Invariants:
+
+* session exists
+* `storage_key` exists on disk
+* session status must be `uploaded` (or `created` if you allow upload+analysis combined; default: uploaded)
+
+### 7.2 Pipeline stages (exact order)
+
+#### Stage A — Load & validate
+
+1. Load `pitch_sessions`
+2. Validate raw file exists: `<LOCAL_STORAGE_PATH>/<storage_key>`
+3. Validate file size <= `MAX_UPLOAD_MB`
+4. Set job `running`, session `processing`
+
+#### Stage B — Duration check (ffprobe)
+
+* run `ffprobe` to get duration seconds:
+
+  * if `duration > MAX_VIDEO_SECONDS` → fail (store `VIDEO_TOO_LONG`)
+* Store `duration_sec` in session.
+
+#### Stage C — Preprocess (ffmpeg)
+
+1. Extract audio:
+
+   * target: mono, 16kHz wav
+   * output: `pitch/<id>/audio.wav`
+2. Frame sampling:
+
+   * fps = `FRAME_FPS` (default 12)
+   * output: `pitch/<id>/frames/frame_%06d.jpg`
+3. Write preprocess metadata to `artifacts/metrics.json` (partial)
+
+#### Stage D — Speech analytics (Whisper)
+
+Input: `audio.wav`
+Outputs:
+
+* transcript segments with timestamps
+* derived metrics:
+
+  * `words_per_minute`
+  * `filler_ratio`
+  * `long_pauses`
+
+Write transcript artifact:
+
+* `artifacts/transcript.json`
+
+#### Stage E — Vision analytics (MediaPipe)
+
+Input: sampled frames
+Outputs:
+
+* pose metrics:
+
+  * `movement_score_raw`
+  * `frozen_ratio`
+  * `excessive_movement_ratio`
+  * `posture_stability`
+* face/head pose metrics:
+
+  * `camera_facing_ratio`
+
+#### Stage F — Scoring
+
+Convert metrics → scores 0..10:
+
+* `pace_score`
+* `clarity_score`
+* `gesture_score`
+* `posture_score`
+* `eye_contact_score`
+* `presence_score`
+* `overall_pitch_score` (weighted)
+
+#### Stage G — Highlights
+
+Create timeline events:
+
+* pace too fast/slow segments (from transcript timestamps)
+* long pauses segments
+* gaze away segments (consecutive frames threshold)
+* frozen/excessive movement segments
+
+#### Stage H — Tips (actionable)
+
+Rule-based tips generated from thresholds (see §10).
+
+(Optional) Gemini coaching:
+
+* only if enabled and only metrics-based input (no raw video)
+
+#### Stage I — Persist results + finalize
+
+* upsert `pitch_results`
+* session status `done`
+* job status `done`
+
+On exception:
+
+* session status `failed`
+* job status `failed`
+* store sanitized error
+
+---
+
+## 8) ML_MODE behavior (lite vs full)
+
+### 8.1 `ML_MODE=lite` (default MVP)
+
+* Uses lower compute settings:
+
+  * frame sampling: `FRAME_FPS` capped (e.g. <= 12)
+  * mediapipe runs on subset of frames if needed (e.g. every 2nd frame)
+  * whisper small/base model (CPU-friendly)
+* Output schema is same as full mode.
+
+### 8.2 `ML_MODE=full` (future)
+
+* Higher FPS / more frames analyzed
+* Better gaze estimation models if needed
+* More granular highlights
+
+---
+
+## 9) Metrics Contract (PitchMetrics)
+
+### 9.1 Required metrics (minimum)
+
+```json
+{
+  "duration_sec": 120,
+  "words_per_minute": 155.2,
+  "filler_ratio": 0.04,
+  "long_pauses": 2,
+  "movement_score_raw": 0.62,
+  "frozen_ratio": 0.18,
+  "excessive_movement_ratio": 0.07,
+  "posture_stability": 0.74,
+  "camera_facing_ratio": 0.58
+}
+```
+
+### 9.2 Optional metrics (nice-to-have)
+
+* `speech_rate_variance`
+* `avg_pause_sec`
+* `voice_energy_db`
+* `framing_quality`
+
+---
+
+## 10) Scoring Rules (0..10) — deterministic mapping
+
+> Qoidalar deterministic bo‘lsin: bir xil video → bir xil score.
+
+### 10.1 Pace score (WPM)
+
+Ideal window: **130–170 WPM**
+
+Example mapping:
+
+* 130–170 → 8.0–10.0
+* 110–130 yoki 170–190 → 6.0–8.0
+* 90–110 yoki 190–210 → 4.0–6.0
+* <90 yoki >210 → 0.0–4.0
+
+### 10.2 Clarity score
+
+Inputs: `filler_ratio`, `long_pauses`
+
+* filler:
+
+  * <0.03 → +2
+  * 0.03–0.06 → +1
+  * > 0.06 → +0
+* pauses penalty:
+
+  * 0–1: 0 penalty
+  * 2–3: small penalty
+  * > 3: bigger penalty
+
+Final clamp: 0..10
+
+### 10.3 Gesture score
+
+Inputs: `movement_score_raw`, `frozen_ratio`, `excessive_movement_ratio`
+
+* High frozen_ratio → penalty
+* High excessive_movement_ratio → penalty
+* Moderate movement_score_raw best
+
+### 10.4 Posture score
+
+Input: `posture_stability` (0..1)
+
+* map stability to 0..10, penalize extreme variance
+
+### 10.5 Eye contact score
+
+Input: `camera_facing_ratio` (0..1)
+
+* > 0.65 → 8–10
+* 0.45–0.65 → 6–8
+* <0.45 → 3–6
+
+### 10.6 Presence score
+
+Combine:
+
+* posture + eye_contact + gesture (weighted)
+
+### 10.7 Overall pitch score
+
+Default weights:
+
+* pace 0.20
+* clarity 0.25
+* gesture 0.15
+* posture 0.15
+* eye_contact 0.15
+* presence 0.10
+
+---
+
+## 11) Highlights Contract (timeline)
+
+### 11.1 Event schema
+
+```json
+{
+  "t_start": 42.0,
+  "t_end": 55.0,
+  "type": "pace_too_fast",
+  "note": "Gap juda tezlashgan"
+}
+```
+
+### 11.2 Highlight types (minimum set)
+
+* `pace_too_fast`
+* `pace_too_slow`
+* `long_pause`
+* `low_eye_contact`
+* `frozen_gestures`
+* `excessive_movement`
+
+---
+
+## 12) Tips generation (rule-based, actionable)
+
+### 12.1 Tip rules (minimum)
+
+* If WPM too high/low:
+
+  * “Tezlikni 130–170 WPM oralig‘ida ushlang.”
+* If filler_ratio > 0.06:
+
+  * “Filler so‘zlarni kamaytiring (maqsad: <3%).”
+* If long_pauses > 3:
+
+  * “Pauzalarni qisqartiring: gaplar orasini 0.5–1.0s.”
+* If camera_facing_ratio < 0.55:
+
+  * “Kameraga qarash ulushini 60%+ ga chiqarishga harakat qiling.”
+* If frozen_ratio > 0.35:
+
+  * “Qol/qo‘l gestlarini biroz jonlantiring (tabiiy, sekin).”
+* If excessive_movement_ratio > 0.20:
+
+  * “Harakatlarni kamaytiring: ko‘p tebranmasdan, aniq gesture ishlating.”
+
+### 12.2 Tip output contract
+
+* `tips`: list[str], max 10
+* Always include top 3 highest-impact tips.
+
+### 12.3 Optional Gemini coaching (metrics-only)
+
+If enabled:
+
+* Input: `{metrics, scores, highlights}`
+* Output: `tips` enrichment (max 10)
+* Safety: raw video/transcriptni yubormaslik (transcript yuborish — optional, default OFF)
+
+---
+
+## 13) Error handling (exact codes)
+
+### 13.1 Upload errors
+
+* `UPLOAD_INVALID_KEY` (path traversal)
+* `UPLOAD_TOO_LARGE`
+* `UPLOAD_UNSUPPORTED_TYPE`
+* `UPLOAD_WRITE_FAILED`
+
+### 13.2 Analysis errors
+
+* `VIDEO_NOT_FOUND`
+* `VIDEO_TOO_LONG`
+* `FFPROBE_FAILED`
+* `FFMPEG_FAILED`
+* `WHISPER_FAILED`
+* `MEDIAPIPE_FAILED`
+* `RESULT_PERSIST_FAILED`
+
+### 13.3 Behavior
+
+* On failure:
+
+  * `pitch_sessions.status = failed`
+  * `analysis_jobs.status = failed`
+  * `analysis_jobs.error` = sanitized message (no stack trace in prod)
+
+---
+
+## 14) Observability (what to log/store)
+
+### 14.1 Worker logs (structured)
+
+* `job_id`, `pitch_session_id`, `request_id` (if propagated)
+* stage timings:
+
+  * preprocess_ms, whisper_ms, mediapipe_ms, total_ms
+* derived stats:
+
+  * duration_sec, frame_count, fps_used
+* outcome: done/failed + error code
+
+### 14.2 Persisted metadata (recommended)
+
+* `pitch_results.metrics_json` includes:
+
+  * duration, WPM, ratios
+* `analysis_jobs.attempts`, `started_at`, `finished_at`
+
+---
+
+## 15) Performance & scaling notes (local-first)
+
+* Default: `WORKER_CONCURRENCY=1`
+* If multiple users:
+
+  * queue depth increases; results still consistent
+* For heavy videos:
+
+  * enforce `MAX_VIDEO_SECONDS` and `MAX_UPLOAD_MB`
+  * `FRAME_FPS` can be reduced in lite mode
+
+---
+
+## 16) Security checklist (pitch training)
+
+* [ ] Local upload key sanitization (no `..`, no absolute paths)
+* [ ] Size limit enforced
+* [ ] Duration limit enforced
+* [ ] File type allowlist
+* [ ] Upload atomic write
+* [ ] Rate limiting on upload and start-analysis
+* [ ] User ownership checks for pitch_session access
+* [ ] Do not log raw video bytes or full transcript by default
+
+---
+
+## 17) Testing plan (pitch training only)
+
+### 17.1 Unit tests
+
+* scoring mapping functions (metrics → scores)
+* highlight detector (synthetic metrics/segments)
+* tip rules (threshold-based)
+
+### 17.2 Integration tests (AUTH_MODE=dev)
+
+* create pitch session
+* upload a small dummy file (or fixture)
+* start analysis with `ML_MODE=lite`
+* poll result and validate schema
+
+### 17.3 Worker tests
+
+* mock ffprobe/ffmpeg calls (optional) to avoid external binaries in CI
+* ensure failure paths set statuses correctly
+
+---
+
+## 18) Environment variables (pitch training relevant)
+
+```env
+# Storage (local)
+STORAGE_PROVIDER=local
+LOCAL_STORAGE_PATH=/data/uploads
+PUBLIC_BASE_URL=http://localhost:8000
+
+# Upload constraints
+MAX_UPLOAD_MB=200
+MAX_VIDEO_SECONDS=420
+
+# Preprocess
+FRAME_FPS=12
+
+# ML
+ML_MODE=lite
+
+# Queue
+REDIS_URL=redis://redis:6379/0
+WORKER_CONCURRENCY=1
+```
+
+---
+
+## 19) “Done” criteria (pitch training)
+
+1. `POST /pitch-sessions` works
+2. `upload-url` returns PUT URL
+3. `PUT /storage/upload/...` writes file and marks session `uploaded`
+4. `start-analysis` enqueues job, session becomes `processing`
+5. Worker produces `pitch_results` and session becomes `done`
+6. `GET /pitch-sessions/{id}/result` returns complete `{metrics, scores, highlights, tips}`
+
+---
+
+```
+::contentReference[oaicite:0]{index=0}
